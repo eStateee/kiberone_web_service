@@ -15,6 +15,8 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN_TEST") if DEBUG else os.geten
 
 # Новая платформа резюме (klik_resume_backend): резюме и отзывы родителей
 KLIK_PLATFORM_API_URL = os.getenv("KLIK_PLATFORM_API_URL", "https://klik-platform.of.by").rstrip("/")
+# Общий с платформой секрет: им подписана отправка заказов и закрыт /kibershop/orders_list/
+KLIK_PLATFORM_SERVICE_TOKEN = os.getenv("KLIK_PLATFORM_SERVICE_TOKEN", "").strip()
 
 # ======================
 # HOSTS & DOMAINS
@@ -267,6 +269,11 @@ LOGGING = {
             "propagate": True,
         },
         "app_kiberclub": {
+            "handlers": ["console", "file"],
+            "level": "INFO",
+            "propagate": True,
+        },
+        "app_kibershop": {
             "handlers": ["console", "file"],
             "level": "INFO",
             "propagate": True,
