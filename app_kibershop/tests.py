@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 from io import StringIO
 from unittest.mock import Mock, patch
@@ -18,9 +19,11 @@ from kombu.exceptions import OperationalError
 
 from app_api.tasks.crm_sync import sync_all_users_with_crm
 from app_kiberclub.models import AppUser, Branch, Client
-from app_kibershop.models import Cart, Order, OrderItem, OrderOutbox, Product
-from app_kibershop.order_service import NotEnoughStock, cancel_reservation, reserve_order
-from app_kibershop.platform_orders import OrderDateMissing, SendResult, enqueue_order, send_outbox
+from app_kibershop.models import Cart, Category, Order, OrderItem, OrderOutbox, Product
+from app_kibershop.order_service import CartChanged, NotEnoughStock, cancel_reservation, reserve_order
+from app_kibershop.platform_orders import (
+    OrderDateMissing, OrderEmpty, OrderNotPaid, SendResult, confirm_payment, enqueue_order, send_outbox,
+)
 from app_kibershop.tasks import resend_orders_to_platform, send_order_to_platform
 
 TOKEN = "test-service-token"
@@ -63,15 +66,16 @@ class ShopMixin:
         return patcher.start()
 
     def make_paid_order(self, product=None, quantity=1, **kwargs):
+        kwargs.setdefault("payment_status", Order.PaymentStatus.PAID)
         order = Order.objects.create(user=self.child, **kwargs)
         OrderItem.objects.create(order=order, product=product or self.bag, quantity=quantity)
         return order
 
     def make_old_order(self, quantity=1):
-        """Заказ, оформленный до появления даты и цены."""
+        """Заказ, оформленный до появления даты, оплаты, цены и названия."""
         order = self.make_paid_order(quantity=quantity)
-        Order.objects.filter(pk=order.pk).update(created_at=None)
-        order.items.update(price=None)
+        Order.objects.filter(pk=order.pk).update(created_at=None, payment_status="")
+        order.items.update(price=None, product_name="")
         order.refresh_from_db()
         return order
 
@@ -105,6 +109,25 @@ class OrderModelTests(ShopMixin, TestCase):
         item.save()
         item.refresh_from_db()
         self.assertEqual(item.price, 100)
+
+    def test_replacing_product_updates_name(self):
+        item = self.make_paid_order().items.get()
+        item.product = self.mouse
+        item.save()
+        self.assertEqual(OrderItem.objects.get().product_name, "Мышь")
+
+    def test_items_survive_product_and_category_deletion(self):
+        new, old = self.make_paid_order(quantity=2), self.make_old_order(quantity=2)
+        category = Category.objects.create(name="Категория")
+        Product.objects.filter(pk=self.bag.pk).update(category=category, name="Переименован", price=200)
+        category.delete()
+        self.assertFalse(Product.objects.filter(pk=self.bag.pk).exists())
+        for order, expected in ((new, ("Рюкзак", 150)), (old, ("Переименован", 200))):
+            item = order.items.get()
+            self.assertIsNone(item.product)
+            self.assertEqual((item.display_name, item.unit_price), expected)
+            self.assertEqual(Order.objects.get(pk=order.pk).total_sum(), expected[1] * 2)
+        self.assertEqual(OrderItem.objects.all().total_sum(), 700)
 
     def test_changing_quantity_keeps_price(self):
         item = self.make_paid_order().items.get()
@@ -149,6 +172,7 @@ class MakeOrderTests(MakeOrderMixin, TestCase):
         self.assertMessage(response, "Заказ успешно создан!")
         order = Order.objects.get()
         self.assertEqual(order.total_sum(), 400)
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
         self.spend.assert_called_once_with(self.branch.id, "5120", 400, note="KIBERSHOP")
         self.assertStock(self.bag, 3, True)
         self.assertStock(self.mouse, 0, False)
@@ -169,9 +193,10 @@ class MakeOrderTests(MakeOrderMixin, TestCase):
         self.assertEqual(Cart.objects.count(), 2)
 
     def test_crm_refusal_rolls_everything_back(self):
+        # Явный отказ или баланс не изменился: кликоины точно не списаны
         refusals = {
-            "пустой ответ": {"return_value": None},
             "success: false": {"return_value": {"success": False}},
+            "пустой ответ": {"return_value": None},
             "исключение": {"side_effect": RuntimeError("crm")},
         }
         self.add_to_cart(self.bag, 2)
@@ -184,7 +209,106 @@ class MakeOrderTests(MakeOrderMixin, TestCase):
                 self.assertNothingOrdered()
                 self.assertStock(self.bag, 5, True)
                 self.assertStock(self.mouse, 1, True)
-                self.assertEqual(Cart.objects.count(), 2)
+                self.assertEqual(set(Cart.objects.values_list("product__name", "quantity")), {("Рюкзак", 2), ("Мышь", 1)})
+
+    def order_with_unclear_answer(self, before, after):
+        """CRM не ответила на списание 300 кликоинов, баланс читается до и после."""
+        self.spend.return_value = None
+        self.kiberons.side_effect = [before, after]
+        self.add_to_cart(self.bag, 2)
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.make_order()
+
+    def test_unclear_answer_but_balance_decreased_is_paid(self):
+        for before, after in ((1000, 700), ("1000", "700.00"), (1000.5, 700.5), ("1 000,50", "700,50"), ("300", 0)):
+            with self.subTest(before=before, after=after):
+                Order.objects.all().delete()
+                Cart.objects.all().delete()
+                Product.objects.filter(pk=self.bag.pk).update(quantity_in_stock=5)
+                response = self.order_with_unclear_answer(before, after)
+                self.assertMessage(response, "Заказ успешно создан!")
+                self.assertEqual(Order.objects.get().payment_status, Order.PaymentStatus.PAID)
+                self.assertIsNotNone(Order.objects.get().outbox)
+
+    def test_unclear_answer_and_same_balance_is_rolled_back(self):
+        response = self.order_with_unclear_answer("1000.00", 1000)
+        self.assertMessage(response, "Ошибка при списании кликоинов")
+        self.assertNothingOrdered()
+        self.assertStock(self.bag, 5, True)
+        self.assertEqual(Cart.objects.get().quantity, 2)
+
+    def test_unclear_answer_and_unclear_balance_waits_for_manager(self):
+        for after in (None, RuntimeError("crm"), "нет данных", "NaN", 850, 1200):
+            with self.subTest(after=after):
+                Order.objects.all().delete()
+                Cart.objects.all().delete()
+                Product.objects.filter(pk=self.bag.pk).update(quantity_in_stock=5)
+                response = self.order_with_unclear_answer(1000, after)
+                order = Order.objects.get()
+                self.assertRedirects(
+                    response, reverse("app_kibershop:profile_page"), fetch_redirect_response=False
+                )
+                self.assertIn("Его проверит менеджер", [str(m) for m in get_messages(response.wsgi_request)][-1])
+                self.assertEqual(order.payment_status, Order.PaymentStatus.UNKNOWN)
+                self.assertStock(self.bag, 3, True)
+                self.assertFalse(Cart.objects.exists())
+                self.assertEqual(resend_orders_to_platform(), {})
+                self.assertFalse(OrderOutbox.objects.exists())
+        self.put.assert_not_called()
+
+    def test_explicit_refusal_does_not_reread_balance(self):
+        self.spend.return_value = {"success": False}
+        self.add_to_cart(self.bag)
+        self.make_order()
+        self.kiberons.assert_called_once()
+        self.assertNothingOrdered()
+
+    def test_unreadable_balance_before_order(self):
+        self.kiberons.return_value = "ошибка"
+        self.add_to_cart(self.bag)
+        self.assertMessage(self.make_order(), "Нам не удалось получить количество ваших кликоинов.")
+        self.spend.assert_not_called()
+
+    def test_unclear_answer_log_has_no_name(self):
+        with self.assertLogs("app_kibershop", logging.INFO) as logs:
+            self.order_with_unclear_answer(1000, None)
+        self.assertNotIn(CHILD_NAME, "\n".join(logs.output))
+
+    def test_killed_process_leaves_order_waiting_and_unsent(self):
+        # gunicorn по таймауту останавливает воркер через SystemExit
+        self.spend.side_effect = SystemExit(1)
+        self.add_to_cart(self.bag, 2)
+        with self.assertRaises(SystemExit):
+            self.make_order()
+        order = Order.objects.get()
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PENDING)
+        self.assertEqual(resend_orders_to_platform(), {})
+        with self.assertRaises(OrderNotPaid):
+            enqueue_order(order)
+
+    def test_second_submit_during_spending_gets_empty_cart(self):
+        def spend(*args, **kwargs):
+            self.spend.side_effect = None
+            self.assertMessage(self.make_order(), "Ваша корзина пуста.")
+            return {"success": True}
+
+        self.spend.side_effect = spend
+        self.add_to_cart(self.bag, 2)
+        self.make_order()
+        self.spend.assert_called_once()
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertStock(self.bag, 3, True)
+
+    def test_cart_taken_between_reading_and_reserve(self):
+        def reserve(client, cart_items):
+            Cart.objects.all().delete()
+            return reserve_order(client, cart_items)
+
+        self.add_to_cart(self.bag, 2)
+        with patch("app_kibershop.views.reserve_order", side_effect=reserve):
+            self.assertMessage(self.make_order(), "Ваша корзина пуста.")
+        self.spend.assert_not_called()
+        self.assertNothingOrdered()
 
     def test_not_enough_kiberons(self):
         self.kiberons.return_value = 100
@@ -239,7 +363,10 @@ class MakeOrderTests(MakeOrderMixin, TestCase):
         with patch("app_kibershop.views.enqueue_order", side_effect=RuntimeError("db")):
             response = self.make_order()
         self.assertMessage(response, "Заказ успешно создан!")
-        self.assertEqual(Order.objects.count(), 1)
+        self.assertIsNone(Order.objects.get().outbox)
+        # Периодическая досылка подбирает потерянный заказ сама
+        self.assertEqual(resend_orders_to_platform(), {"sent": 1})
+        self.assertTrue(Order.objects.get().outbox.is_sent)
 
 
 class MakeOrderTransactionTests(MakeOrderMixin, TransactionTestCase):
@@ -258,23 +385,40 @@ class MakeOrderTransactionTests(MakeOrderMixin, TransactionTestCase):
 
 class ReservationTests(ShopMixin, TestCase):
     def cart(self, *lines):
-        return [Cart(user=self.child, product=product, quantity=quantity) for product, quantity in lines]
+        return [Cart.objects.create(user=self.child, product=p, quantity=quantity) for p, quantity in lines]
 
     def test_same_product_in_two_cart_rows_is_summed(self):
         with self.assertRaises(NotEnoughStock):
             reserve_order(self.child, self.cart((self.bag, 3), (self.bag, 3)))
         self.assertStock(self.bag, 5, True)
 
-    def test_stock_taken_after_check_rolls_reservation_back(self):
-        # Проверка корзины видит прежний остаток, а мышь уже забрал параллельный заказ
+    def test_same_cart_is_reserved_only_once(self):
         cart = self.cart((self.bag, 1), (self.mouse, 1))
-        Product.objects.filter(pk=self.mouse.pk).update(quantity_in_stock=0)
-        stale_stock = [(self.bag.pk, 5), (self.mouse.pk, 1)]
-        with patch("django.db.models.query.QuerySet.values_list", return_value=stale_stock):
-            with self.assertRaises(NotEnoughStock):
-                reserve_order(self.child, cart)
+        reserve_order(self.child, cart)
+        with self.assertRaises(CartChanged):
+            reserve_order(self.child, cart)
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertStock(self.bag, 4, True)
+
+    def test_partly_changed_cart_is_not_reserved(self):
+        cart = self.cart((self.bag, 1), (self.mouse, 1))
+        Cart.objects.filter(product=self.mouse).delete()
+        with self.assertRaises(CartChanged):
+            reserve_order(self.child, cart)
+        self.assertEqual(Cart.objects.get().product, self.bag)
+
+    def test_cancel_merges_cart_with_products_added_meanwhile(self):
+        reservation = reserve_order(self.child, self.cart((self.bag, 2), (self.mouse, 1)))
+        self.cart((self.bag, 1))
+        self.mouse.delete()
+        cancel_reservation(reservation)
+        self.assertEqual(list(Cart.objects.values_list("product__name", "quantity")), [("Рюкзак", 3)])
+
+    def test_cancel_works_when_client_is_removed(self):
+        reservation = reserve_order(self.child, self.cart((self.bag, 2)))
+        self.child.delete()
+        cancel_reservation(reservation)
         self.assertStock(self.bag, 5, True)
-        self.assertFalse(Order.objects.exists())
 
     def test_cancel_returns_availability_after_parallel_order_took_the_rest(self):
         first = reserve_order(self.child, self.cart((self.bag, 3)))
@@ -290,7 +434,7 @@ class ReservationTests(ShopMixin, TestCase):
 
     def test_cancel_of_already_queued_order_sends_cancellation(self):
         reservation = reserve_order(self.child, self.cart((self.bag, 1)))
-        outbox = enqueue_order(reservation.order)
+        outbox = confirm_payment(reservation.order)
         cancel_reservation(reservation)
         outbox.refresh_from_db()
         self.assertTrue(outbox.is_cancelled)
@@ -421,10 +565,82 @@ class SendOrderTests(ShopMixin, TestCase):
     def test_old_order_requires_date_once(self):
         old_order = self.make_old_order()
         with self.assertRaises(OrderDateMissing):
-            enqueue_order(old_order)
+            confirm_payment(old_order)
+        old_order.refresh_from_db()
+        self.assertEqual(old_order.payment_status, "")
         date = timezone.make_aware(datetime.datetime(2026, 12, 1))
-        enqueue_order(old_order, ordered_at=date)
+        confirm_payment(old_order, ordered_at=date)
         self.assertEqual(enqueue_order(old_order).payload["ordered_at"], "2026-12-01T00:00:00+03:00")
+
+    def test_only_paid_orders_are_queued(self):
+        for status in ("", "pending", "unknown"):
+            with self.subTest(status), self.assertRaises(OrderNotPaid):
+                enqueue_order(self.make_paid_order(payment_status=status))
+        self.assertEqual(OrderOutbox.objects.count(), 1)
+
+    def test_resend_queues_only_lost_paid_orders(self):
+        lost = self.make_paid_order()
+        for status in ("", "pending", "unknown"):
+            self.make_paid_order(payment_status=status)
+        Order.objects.create(user=self.child, payment_status="paid")  # без позиций
+        self.assertEqual(resend_orders_to_platform(), {"sent": 2})
+        self.assertEqual(
+            set(OrderOutbox.objects.values_list("bot_order_id", flat=True)), {self.order.pk, lost.pk}
+        )
+        self.assertEqual(resend_orders_to_platform(), {})
+
+    def test_deleted_product_stays_in_payload(self):
+        self.send()
+        self.bag.delete()
+        enqueue_order(self.order)
+        self.send()
+        self.assertEqual(
+            self.put.call_args.kwargs["json"]["items"], [{"product_name": "Рюкзак", "quantity": 2, "price": 150}]
+        )
+
+    def test_order_without_items_is_not_queued(self):
+        self.send()
+        self.order.items.all().delete()
+        with self.assertRaises(OrderEmpty):
+            enqueue_order(self.order)
+        self.outbox.refresh_from_db()
+        self.assertEqual((self.outbox.revision, self.outbox.is_sent), (1, True))
+
+    def answer(self, *results):
+        self.put.side_effect = [
+            platform_response(200, json.dumps({"result": result, "revision": revision})) for result, revision in results
+        ]
+
+    def test_newer_revision_on_platform_is_overtaken(self):
+        self.answer(("ignored", 5), ("updated", 6))
+        self.assertEqual(self.send(), SendResult.SENT)
+        self.assertEqual([c.kwargs["json"]["revision"] for c in self.put.call_args_list], [1, 6])
+        self.assertEqual((self.outbox.revision, self.outbox.is_sent), (6, True))
+
+    def test_same_revision_never_sent_by_us_is_overtaken(self):
+        self.answer(("ignored", 1), ("updated", 2))
+        self.send()
+        self.assertEqual((self.outbox.revision, self.outbox.is_sent), (2, True))
+
+    def test_same_revision_after_lost_answer_is_success(self):
+        OrderOutbox.objects.update(attempts=1)
+        self.answer(("ignored", 1))
+        self.assertEqual(self.send(), SendResult.SENT)
+        self.assertEqual((self.outbox.revision, self.outbox.is_sent), (1, True))
+
+    def test_edit_during_ignored_request_is_not_lost(self):
+        def put(*args, **kwargs):
+            if self.put.call_count == 1:
+                self.order.items.update(quantity=4)
+                enqueue_order(self.order)
+                return platform_response(200, '{"result": "ignored", "revision": 5}')
+            return platform_response(200, '{"result": "updated", "revision": 6}')
+
+        self.put.side_effect = put
+        self.send()
+        body = self.put.call_args.kwargs["json"]
+        self.assertEqual((body["revision"], body["items"][0]["quantity"]), (6, 4))
+        self.assertTrue(self.outbox.is_sent)
 
     def test_logs_contain_neither_token_nor_name(self):
         with self.assertLogs("app_kibershop", logging.INFO) as logs:
@@ -505,6 +721,7 @@ class OrderAdminTests(ShopMixin, TestCase):
         self.post(reverse("admin:app_kibershop_order_add"), self.form_data(items=[(None, self.bag, 2)]))
         order = Order.objects.get()
         self.assertIsNotNone(order.created_at)
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
         self.assertEqual(order.items.get().price, 150)
         self.assertEqual(
             order.outbox.payload["items"], [{"product_name": "Рюкзак", "quantity": 2, "price": 150}]
@@ -524,16 +741,55 @@ class OrderAdminTests(ShopMixin, TestCase):
         self.assertEqual((outbox.revision, outbox.is_sent), (2, False))
         self.assertEqual([i["quantity"] for i in outbox.payload["items"]], [3, 1])
 
-    def test_editing_old_order_without_date_warns(self):
+    def test_unverified_order_is_sent_only_after_confirmation(self):
         order = self.make_old_order()
         url = reverse("admin:app_kibershop_order_change", args=[order.pk])
         items = [(order.items.get().pk, self.bag, 1)]
         texts = self.post(url, self.form_data(order, None, items))
-        self.assertTrue(any("заполните дату" in text for text in texts))
+        self.assertTrue(any("оплата не подтверждена" in text for text in texts), texts)
+        texts = self.action("resend_to_platform", [order])
+        self.assertTrue(any("оплата не подтверждена" in text for text in texts), texts)
+        texts = self.action("confirm_payment", [order])
+        self.assertTrue(any("не указана дата" in text for text in texts), texts)
         self.assertFalse(OrderOutbox.objects.exists())
+        self.resend_task.assert_not_called()
 
         self.post(url, self.form_data(order, timezone.now(), items))
+        self.assertFalse(OrderOutbox.objects.exists())
+        self.action("confirm_payment", [order])
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
         self.assertEqual(OrderOutbox.objects.count(), 1)
+        self.resend_task.assert_called_once()
+
+    def test_payment_status_filter(self):
+        orders = {status: self.make_paid_order(payment_status=status) for status in ("", "pending", "paid", "unknown")}
+        for status, order in orders.items():
+            with self.subTest(status):
+                response = self.client.get(self.changelist, {"payment_status__exact": status})
+                self.assertEqual([o.pk for o in response.context["cl"].result_list], [order.pk])
+        response = self.client.get(self.changelist)
+        for label in Order.PaymentStatus.labels:
+            self.assertContains(response, label)
+
+    def test_order_with_deleted_product_can_be_edited(self):
+        order = self.make_paid_order(quantity=2)
+        self.bag.delete()
+        url = reverse("admin:app_kibershop_order_change", args=[order.pk])
+        self.assertContains(self.client.get(url), "Рюкзак")
+        data = self.form_data(order, order.created_at, [(order.items.get().pk, self.mouse, 3)])
+        data["items-0-product"] = ""
+        self.post(url, data)
+        item = order.items.get()
+        self.assertEqual((item.product, item.product_name, item.price, item.quantity), (None, "Рюкзак", 150, 3))
+
+    def test_new_item_requires_product(self):
+        order = self.make_paid_order()
+        data = self.form_data(order, order.created_at, [(order.items.get().pk, self.bag, 1), (None, self.mouse, 2)])
+        data["items-1-product"] = ""
+        response = self.client.post(reverse("admin:app_kibershop_order_change", args=[order.pk]), data)
+        self.assertContains(response, "Выберите товар")
+        self.assertEqual(order.items.count(), 1)
 
     def test_single_delete_sends_cancellation(self):
         order = self.make_paid_order()
@@ -611,41 +867,71 @@ class ExportCommandTests(ShopMixin, TestCase):
         call_command("export_orders_to_platform", *args, stdout=out)
         return out.getvalue()
 
-    def test_dry_run_changes_nothing(self):
-        self.make_paid_order()
-        self.assertIn("Будет поставлено в очередь: 1", self.export("--dry-run"))
+    def test_dry_run_lists_all_unverified_orders(self):
+        paid, old = self.make_paid_order(), self.make_old_order(quantity=2)
+        unknown = self.make_paid_order(payment_status="unknown")
+        output = self.export("--dry-run")
+        self.assertIn(f"Заказ №{old.pk}: crm_id 5120, сумма 300, дата нет", output)
+        self.assertIn("Непроверенных заказов: 1", output)
+        self.assertNotIn(f"№{paid.pk}:", output)
+        self.assertNotIn(f"№{unknown.pk}:", output)
+        self.assertNotIn(CHILD_NAME, output)
         self.assertFalse(OrderOutbox.objects.exists())
+
+    def test_dry_run_with_orders_changes_nothing(self):
+        old = self.make_old_order()
+        output = self.export("--dry-run", "--orders", str(old.pk), "--date", "2026-12-01")
+        self.assertIn("Будет поставлено в очередь: 1", output)
+        old.refresh_from_db()
+        self.assertEqual((old.payment_status, old.outbox), ("", None))
         self.resend_task.assert_not_called()
 
-    def test_order_without_date_is_skipped_until_date_is_given(self):
-        dated, old = self.make_paid_order(), self.make_old_order()
-        output = self.export()
-        self.assertIn(f"Заказ №{old.pk}: пропущен, нет даты", output)
-        self.assertIn("Поставлено в очередь: 1", output)
-
-        self.export("--date", "2026-12-01")
-        old.refresh_from_db()
-        self.assertIsNone(old.created_at)
-        self.assertEqual(old.outbox.payload["ordered_at"], "2026-12-01T00:00:00+03:00")
-        dated.refresh_from_db()
-        self.assertNotIn("2026-12-01", dated.outbox.payload["ordered_at"])
-
-    def test_second_run_creates_no_duplicates(self):
+    def test_export_requires_explicit_list(self):
         self.make_old_order()
-        self.export("--date", "2026-12-01")
-        before = OrderOutbox.objects.values("external_id", "revision", "payload").get()
-        self.assertIn("Уже были в очереди: 1", self.export("--date", "2027-01-01"))
-        self.assertEqual(OrderOutbox.objects.values("external_id", "revision", "payload").get(), before)
-
-    def test_order_without_items_is_skipped(self):
-        Order.objects.create(user=self.child)
-        self.assertIn("пропущен, нет позиций", self.export())
+        with self.assertRaises(CommandError):
+            self.export("--date", "2026-12-01")
         self.assertFalse(OrderOutbox.objects.exists())
 
-    def test_wrong_date(self):
-        for value in ("01.12.2026", "2026-13-45"):
-            with self.subTest(value), self.assertRaises(CommandError):
-                self.export("--date", value)
+    def test_only_listed_orders_are_exported_and_marked_paid(self):
+        listed, other = self.make_old_order(), self.make_old_order()
+        output = self.export("--orders", f"{listed.pk}, 999", "--date", "2026-12-01")
+        self.assertIn("Заказ №999: пропущен, не найден", output)
+        self.assertIn("Поставлено в очередь: 1", output)
+        listed.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual((listed.payment_status, listed.created_at), (Order.PaymentStatus.PAID, None))
+        self.assertEqual(listed.outbox.payload["ordered_at"], "2026-12-01T00:00:00+03:00")
+        self.assertEqual((other.payment_status, other.outbox), ("", None))
+        self.resend_task.assert_called_once()
+
+    def test_orders_without_date_or_items_stay_unverified(self):
+        old = self.make_old_order()
+        empty = Order.objects.create(user=self.child)
+        output = self.export("--orders", f"{old.pk},{empty.pk}")
+        self.assertIn(f"Заказ №{old.pk}: пропущен, нет даты", output)
+        self.assertIn(f"Заказ №{empty.pk}: пропущен, нет позиций", output)
+        self.assertEqual(set(Order.objects.values_list("payment_status", flat=True)), {""})
+
+    def test_second_run_creates_no_duplicates(self):
+        old = self.make_old_order()
+        self.export("--orders", str(old.pk), "--date", "2026-12-01")
+        before = OrderOutbox.objects.values("external_id", "revision", "payload").get()
+        self.assertIn("уже в очереди", self.export("--orders", str(old.pk), "--date", "2027-01-01"))
+        self.assertEqual(OrderOutbox.objects.values("external_id", "revision", "payload").get(), before)
+
+    def test_exported_order_does_not_depend_on_catalog(self):
+        old = self.make_old_order(quantity=2)
+        self.export("--orders", str(old.pk), "--date", "2026-12-01")
+        Product.objects.filter(pk=self.bag.pk).update(price=999, name="Другое")
+        self.assertEqual(old.items.values("price", "product_name").get(), {"price": 150, "product_name": "Рюкзак"})
+        self.assertEqual(
+            enqueue_order(old).payload["items"], [{"product_name": "Рюкзак", "quantity": 2, "price": 150}]
+        )
+
+    def test_wrong_arguments(self):
+        for args in (("--date", "01.12.2026"), ("--date", "2026-13-45"), ("--orders", "1,а"), ("--orders", ",")):
+            with self.subTest(args), self.assertRaises(CommandError):
+                self.export("--dry-run", *args)
 
 
 class OrderPagesTests(ShopMixin, TestCase):
@@ -668,6 +954,18 @@ class OrderPagesTests(ShopMixin, TestCase):
         response = self.client.get(self.url, headers={"X-Service-Token": TOKEN})
         item = response.json()["orders"][0]["items"][0]
         self.assertEqual((item["product_price"], item["total_price"]), (150, 300))
+
+    def test_pages_work_without_product(self):
+        Product.objects.all().delete()
+        session = self.client.session
+        session["client_id"] = self.child.crm_id
+        session.save()
+        response = self.client.get(reverse("app_kibershop:profile_page"))
+        self.assertContains(response, "Рюкзак")
+        self.assertEqual(response.context["total_sum"], 300)
+        response = self.client.get(self.url, headers={"X-Service-Token": TOKEN})
+        item = response.json()["orders"][0]["items"][0]
+        self.assertEqual((item["product_id"], item["product_name"], item["total_price"]), (None, "Рюкзак", 300))
 
     def test_orders_list_denies_without_valid_token(self):
         for headers in ({}, {"X-Service-Token": ""}, {"X-Service-Token": "wrong"}, {"X-Service-Token": "токен"}):
