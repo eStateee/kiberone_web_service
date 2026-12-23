@@ -5,7 +5,7 @@ from app_kibershop.models import (
     Category, Product, OrderItem, Order, OrderOutbox, Cart, OrderAvailabilitySettings, RunningLine,
 )
 from app_kibershop.platform_orders import (
-    OrderDateMissing, enqueue_cancellation, enqueue_order, requeue, schedule_resend,
+    OrderNotReady, confirm_payment, enqueue_cancellation, enqueue_order, requeue, schedule_resend,
 )
 
 
@@ -23,18 +23,19 @@ class ProductAdmin(admin.ModelAdmin):
 class OrderItemInline(admin.TabularInline):
     model = OrderItem
     extra = 1
-    fields = ["product", "quantity", "price"]
-    readonly_fields = ["price"]
+    fields = ["product", "product_name", "quantity", "price"]
+    readonly_fields = ["product_name", "price"]
 
 
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):
     inlines = [OrderItemInline]
-    list_display = ["id", "created_at", "child_name", "order_sum", "platform_status"]
+    list_display = ["id", "created_at", "child_name", "order_sum", "payment_status", "platform_status"]
+    list_filter = ["payment_status", "created_at"]
     list_select_related = ["user", "outbox"]
-    fields = ["user", "created_at", "platform_status"]
-    readonly_fields = ["platform_status"]
-    actions = ["resend_to_platform"]
+    fields = ["user", "created_at", "payment_status", "platform_status"]
+    readonly_fields = ["payment_status", "platform_status"]
+    actions = ["confirm_payment", "resend_to_platform"]
     # search_fields = ['user__phone_number']
 
     def get_queryset(self, request):
@@ -56,15 +57,19 @@ class OrderAdmin(admin.ModelAdmin):
 
     platform_status.short_description = "Отправка на платформу"
 
+    def save_model(self, request, obj, form, change):
+        if not change:
+            # Заказ вручную менеджер заводит, когда вопрос с кликоинами уже решён
+            obj.payment_status = Order.PaymentStatus.PAID
+        super().save_model(request, obj, form, change)
+
     def save_related(self, request, form, formsets, change):
         # Именно здесь, а не в save_model: к этому моменту сохранены и позиции заказа
         super().save_related(request, form, formsets, change)
         try:
             enqueue_order(form.instance)
-        except OrderDateMissing:
-            messages.warning(
-                request, "Заказ сохранён, но не отправлен на платформу: заполните дату оформления."
-            )
+        except OrderNotReady as e:
+            messages.warning(request, f"Заказ сохранён, но не отправлен на платформу: {e}.")
 
     def delete_model(self, request, obj):
         with transaction.atomic():
@@ -78,21 +83,29 @@ class OrderAdmin(admin.ModelAdmin):
             super().delete_queryset(request, queryset)
             enqueue_cancellation(outbox_ids)
 
-    @admin.action(description="Отправить на платформу повторно")
+    @admin.action(description="Подтвердить оплату и отправить на платформу", permissions=["change"])
+    def confirm_payment(self, request, queryset):
+        self._send_selected(request, queryset, confirm_payment)
+
+    @admin.action(description="Отправить на платформу повторно", permissions=["change"])
     def resend_to_platform(self, request, queryset):
-        queued, without_date = 0, []
+        self._send_selected(request, queryset, enqueue_order)
+
+    @staticmethod
+    def _send_selected(request, queryset, send):
+        queued, skipped = 0, []
         for order in queryset:
             try:
-                enqueue_order(order, schedule=False)
+                send(order, schedule=False)
                 queued += 1
-            except OrderDateMissing:
-                without_date.append(f"№{order.pk}")
+            except OrderNotReady as e:
+                skipped.append(f"№{order.pk} ({e})")
 
         if queued:
             schedule_resend()
             messages.success(request, f"Поставлено в очередь на отправку: {queued}")
-        if without_date:
-            messages.warning(request, f"Не отправлены, не указана дата оформления: {', '.join(without_date)}")
+        if skipped:
+            messages.warning(request, f"Не отправлены: {', '.join(skipped)}")
 
 
 @admin.register(OrderOutbox)
