@@ -1,17 +1,25 @@
-from email import message
+import enum
+import logging
+from decimal import Decimal, InvalidOperation
 from urllib import response
 import gspread
+from django.conf import settings
 from django.contrib import messages
-from django.db.models import Sum, F
+from django.db.models import Sum
 from django.http import JsonResponse
 from django.shortcuts import render, redirect, get_object_or_404
+from django.utils.crypto import constant_time_compare
 
 from oauth2client.service_account import ServiceAccountCredentials
 from gspread.utils import rowcol_to_a1
 from app_api.alfa_crm_service.crm_service import get_client_kiberons, spent_client_kiberons
 from app_kiberclub.models import Client, Location
 from app_kibershop.models import Category, Product, Cart, Order, OrderItem, OrderAvailabilitySettings, RunningLine
+from app_kibershop.order_service import CartChanged, NotEnoughStock, cancel_reservation, reserve_order
+from app_kibershop.platform_orders import enqueue_order
 
+
+logger = logging.getLogger(__name__)
 
 CREDENTIALS_FILE = "kiberone-tg-bot-a43691efe721.json"
 
@@ -94,6 +102,58 @@ def cart_plus(request, cart_id):
     return redirect(request.META.get("HTTP_REFERER"))
 
 
+class SpendResult(enum.Enum):
+    PAID = "paid"
+    REFUSED = "refused"
+    UNKNOWN = "unknown"
+
+
+def _parse_kiberons(value) -> Decimal | None:
+    """Баланс из CRM бывает числом, дробью или строкой. None, если это не число."""
+    try:
+        balance = Decimal(str(value).strip().replace(" ", "").replace(",", "."))
+    except InvalidOperation:
+        return None
+    return balance if balance.is_finite() else None
+
+
+def _spend_kiberons(client, client_id, amount, balance_before: Decimal) -> SpendResult:
+    """
+    Списывает кликоины в CRM.
+
+    Без внятного ответа (таймаут, обрыв) списание могло состояться, поэтому
+    результат определяется по балансу.
+    """
+    try:
+        response = spent_client_kiberons(client.branch.id, client_id, amount, note="KIBERSHOP")
+    except Exception as e:
+        logger.error(f"Ошибка при списании кликоинов клиента CRM {client_id}: {type(e).__name__}")
+        response = None
+
+    if isinstance(response, dict) and response.get("success") is False:
+        return SpendResult.REFUSED
+    if response:
+        return SpendResult.PAID
+
+    try:
+        balance_after = _parse_kiberons(get_client_kiberons(client.branch.id, client_id))
+    except Exception as e:
+        logger.error(f"Не удалось перечитать баланс клиента CRM {client_id}: {type(e).__name__}")
+        balance_after = None
+    logger.warning(
+        f"CRM не подтвердила списание, клиент CRM {client_id}, сумма {amount}, "
+        f"баланс до {balance_before}, после {balance_after}"
+    )
+
+    if balance_after is None:
+        return SpendResult.UNKNOWN
+    if balance_before - balance_after == amount:
+        return SpendResult.PAID
+    if balance_before == balance_after:
+        return SpendResult.REFUSED
+    return SpendResult.UNKNOWN
+
+
 def make_order(request):
     if request.method == "POST":
 
@@ -116,7 +176,8 @@ def make_order(request):
         # кибероны
         try:
             user_kiberons_count = get_client_kiberons(user_in_db.branch.id, client_id)
-            if not user_kiberons_count:
+            balance = _parse_kiberons(user_kiberons_count)
+            if not user_kiberons_count or balance is None:
                 messages.error(request, "Нам не удалось получить количество ваших кликоинов.", extra_tags="danger")
                 return redirect(request.META.get("HTTP_REFERER"))
         except Exception as e:
@@ -125,51 +186,70 @@ def make_order(request):
 
         # общая сумма заказа
         try:
-            cart_items = Cart.objects.filter(user=user_in_db)
-            if not cart_items.exists():
+            # Один снимок корзины на весь заказ: по нему считаются и цены позиций, и сумма списания
+            cart_items = Cart.objects.filter(user=user_in_db).select_related("product")
+            if not cart_items:
                 messages.error(request, "Ваша корзина пуста.", extra_tags="danger")
                 return redirect(request.META.get("HTTP_REFERER"))
             total_sum = cart_items.total_sum()
         except Cart.DoesNotExist as e:
             return redirect(request.META.get("HTTP_REFERER"))
 
-        if user_kiberons_count < total_sum:
+        if balance < total_sum:
             messages.error(request, "Недостаточно кликоинов", extra_tags="danger")
             return redirect(request.META.get("HTTP_REFERER"))
 
-        # создание заказа
-        order = Order.objects.create(user=user_in_db)
-
-        for item in Cart.objects.filter(user=user_in_db):
-            product_in_db = Product.objects.get(id=item.product.id)
-
-            if product_in_db.quantity_in_stock < item.quantity:
-                messages.error(request, f"Недостаточно товара на складе: {product_in_db.name}", extra_tags="danger")
-                return redirect(request.META.get("HTTP_REFERER"))
-
-            if product_in_db.quantity_in_stock - item.quantity == 0:
-                product_in_db.quantity_in_stock -= item.quantity
-                product_in_db.in_stock = False
-            else:
-                product_in_db.quantity_in_stock -= item.quantity
-            product_in_db.save()
-
-            OrderItem.objects.create(
-                order=order,
-                product=item.product,
-                quantity=item.quantity,
-            )
-
-        # списание киберонов
+        # резерв остатков и создание заказа, корзина забирается вместе с ними
         try:
-            remaining_quantity = total_sum
-            spent_response = spent_client_kiberons(user_in_db.branch.id, client_id, remaining_quantity, note="KIBERSHOP")
-            if not spent_response:
-                message.error(request, "Ошибка при списании кликоинов", extra_tags="danger")
-                return redirect(request.META.get("HTTP_REFERER"))
-        except Exception as e:
+            reservation = reserve_order(user_in_db, cart_items)
+        except NotEnoughStock as e:
+            messages.error(request, f"Недостаточно товара на складе: {e.product_name}", extra_tags="danger")
+            return redirect(request.META.get("HTTP_REFERER"))
+        except CartChanged:
+            if Cart.objects.filter(user=user_in_db).exists():
+                text = "Корзина изменилась, проверьте её и оформите заказ ещё раз."
+            else:
+                text = "Ваша корзина пуста."
+            messages.error(request, text, extra_tags="danger")
+            return redirect(request.META.get("HTTP_REFERER"))
+        order = reservation.order
+
+        # списание киберонов (вне транзакции: запрос в CRM может идти долго)
+        spend_result = _spend_kiberons(user_in_db, client_id, total_sum, balance)
+
+        if spend_result is SpendResult.REFUSED:
+            logger.error(f"Кликоины не списаны, заказ №{order.id} отменяется")
+            try:
+                cancel_reservation(reservation)
+            except Exception:
+                logger.exception(f"Не удалось отменить неоплаченный заказ №{order.id}, удалите его вручную")
             messages.error(request, "Ошибка при списании кликоинов", extra_tags="danger")
             return redirect(request.META.get("HTTP_REFERER"))
+
+        if spend_result is SpendResult.UNKNOWN:
+            logger.error(f"Списание по заказу №{order.id} неизвестно, сверьте его с CRM и подтвердите в админке")
+            try:
+                # Условие по состоянию: менеджер мог уже подтвердить оплату
+                Order.objects.filter(pk=order.pk, payment_status=Order.PaymentStatus.PENDING).update(
+                    payment_status=Order.PaymentStatus.UNKNOWN
+                )
+            except Exception:
+                logger.exception(f"Заказ №{order.id} остался в состоянии «Ожидает списания»")
+            messages.warning(
+                request,
+                f"Заказ №{order.id} сохранён, но CRM не подтвердила списание кликоинов. "
+                f"Его проверит менеджер, оформлять заказ повторно не нужно.",
+                extra_tags="danger",
+            )
+            return redirect("app_kibershop:profile_page")
+
+        # Кликоины списаны: сбой базы или очереди не должен выглядеть для ребёнка как отказ.
+        # Оплаченный заказ, не попавший в очередь, подберёт периодическая досылка.
+        try:
+            Order.objects.filter(pk=order.pk).update(payment_status=Order.PaymentStatus.PAID)
+            enqueue_order(order)
+        except Exception:
+            logger.exception(f"Кликоины по заказу №{order.id} списаны, но он не поставлен в очередь на платформу")
 
         # сохранение в таблице
         # sheet_url = user_in_db.branch.sheet_url
@@ -218,7 +298,6 @@ def make_order(request):
         #             messages.error(request, f"Ошибка при обновлении ячейки: {e}", extra_tags="danger")
         #             return redirect(request.META.get('HTTP_REFERER'))
 
-        Cart.objects.filter(user=user_in_db).delete()
         messages.success(request, "Заказ успешно создан!", extra_tags="success")
         return redirect("app_kibershop:profile_page")
     return redirect(request.META.get("HTTP_REFERER"))
@@ -226,8 +305,8 @@ def make_order(request):
 
 def profile_page(request):
     orders = Order.objects.filter(user=Client.objects.get(crm_id=request.session.get("client_id")))
-    order_items = OrderItem.objects.filter(order__in=orders)
-    total_sum = order_items.aggregate(total_sum=Sum(F("product__price") * F("quantity")))["total_sum"] or 0
+    order_items = OrderItem.objects.filter(order__in=orders).select_related("product")
+    total_sum = order_items.total_sum()
     total_quantity = order_items.aggregate(total_quantity=Sum("quantity"))["total_quantity"] or 0
 
     context = {
@@ -241,7 +320,16 @@ def profile_page(request):
 def get_orders_list(request):
     """
     View that returns a JSON response with a list of all orders
+
+    Содержит ФИО детей, поэтому доступен только с заголовком X-Service-Token.
     """
+    # Пустой токен в настройках означает отказ, иначе пустой заголовок открыл бы доступ всем
+    token = settings.KLIK_PLATFORM_SERVICE_TOKEN
+    if not token or not constant_time_compare(request.headers.get("X-Service-Token", ""), token):
+        return JsonResponse(
+            {"success": False, "error": "Доступ запрещён"}, status=403, json_dumps_params={"ensure_ascii": False}
+        )
+
     orders = Order.objects.all().select_related("user").prefetch_related("items__product")
 
     orders_data = []
@@ -258,11 +346,11 @@ def get_orders_list(request):
             order_data["items"].append(
                 {
                     "id": item.id,
-                    "product_id": item.product.id,
-                    "product_name": item.product.name,
-                    "product_price": item.product.price,
+                    "product_id": item.product_id,
+                    "product_name": item.display_name,
+                    "product_price": item.unit_price,
                     "quantity": item.quantity,
-                    "total_price": item.product.price * item.quantity,
+                    "total_price": item.total_price,
                 }
             )
 

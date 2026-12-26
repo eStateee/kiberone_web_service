@@ -21,11 +21,15 @@
   <section id="orderProducts">
     {% for order_item in order_items %}
     <div class="orderProductCard">
+      {% if order_item.product.image %}
       <img src="{{ order_item.product.image.url }}" class="orderProductImg">
+      {% else %}
+      <p class="orderProductPrice"><b>{{ order_item.display_name }}</b></p>
+      {% endif %}
       <!-- <b><p class="cartProductName">Ноутбук</p></b> -->
       <section class="orderSection">
         <p class="orderProductPrice"><b>{{ order_item.quantity }} шт.</b></p>
-        <p class="orderProductPrice"><b>{{ order_item.product.price }}К</b></p>
+        <p class="orderProductPrice"><b>{{ order_item.unit_price }}К</b></p>
         <p class="orderProductStatus"><b>Заказано</b></p>
       </section>
     </div>
